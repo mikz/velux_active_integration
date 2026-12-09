@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import timedelta
 from time import monotonic
 from typing import TypedDict
@@ -28,6 +29,7 @@ from .api import (
     device_from_module,
 )
 from .const import DOMAIN, async_rate_limit_state
+from .velux_active_client.feedback import Feedback
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,6 +71,110 @@ class VeluxCoordinator(DataUpdateCoordinator[VeluxSnapshot]):
         self.status_observed_at: float | None = None
         self.topology_failed = False
         self.refreshing = False
+        self._feedback: dict[tuple[str, str], Feedback] = {}
+        self.feedback_observed_at: float | None = None
+        self._reconnect: asyncio.TimerHandle | None = None
+        self._reconnect_delay = 5
+        self._feedback_task: asyncio.Task[None] | None = None
+
+    @callback
+    def async_start_feedback(self) -> None:
+        self._reconnect = None
+        self._feedback_task = self._entry.async_create_background_task(
+            self.hass, self._listen_for_feedback(), "VELUX ACTIVE event stream"
+        )
+
+    async def async_shutdown(self) -> None:
+        """Close the socket and cancel any reconnect alongside the polling coordinator."""
+        if self._reconnect is not None:
+            self._reconnect.cancel()
+            self._reconnect = None
+        if self._feedback_task is not None:
+            self._feedback_task.cancel()
+            await asyncio.gather(self._feedback_task, return_exceptions=True)
+        await super().async_shutdown()
+
+    async def _listen_for_feedback(self) -> None:
+        """A lost socket never stops the independent polling schedule."""
+        delay = self._reconnect_delay
+        try:
+            async for updates in self.api.feedback_stream():
+                delay = 5
+                self._apply_feedback(updates)
+        except RateLimitError as err:
+            delay = max(delay, err.retry_after)
+        except APIConnectionError, InvalidAuthError:
+            _LOGGER.debug("VELUX event stream unavailable; polling continues")
+        self._reconnect_delay = min(delay * 2, 300)
+        self._reconnect = self.hass.loop.call_later(delay, self.async_start_feedback)
+
+    @staticmethod
+    def _with_feedback(device: VeluxDevice, event: Feedback) -> VeluxDevice:
+        if device.reachable is False or (
+            device.last_seen is not None and device.last_seen > event.last_seen
+        ):
+            return device
+        if isinstance(device, VeluxGatewayData) and isinstance(event.value, bool):
+            return replace(device, last_seen=event.last_seen, is_raining=event.value)
+        if isinstance(device, (VeluxWindowData, VeluxShutterData)) and isinstance(
+            event.value, tuple
+        ):
+            current, target = event.value
+            return replace(
+                device, last_seen=event.last_seen, current_position=current, target_position=target
+            )
+        return device
+
+    @callback
+    def _apply_feedback(self, updates: list[Feedback]) -> None:
+        if not self.last_update_success:
+            return
+        events: dict[tuple[str, str], Feedback] = {}
+        for event in updates:
+            key = (event.home_id, event.device_id)
+            if key not in events or event.order >= events[key].order:
+                events[key] = event
+        changed = False
+        for home, snapshot in self.data.items():
+            for index, device in enumerate(snapshot["devices"]):
+                key = (home.id, device.id)
+                if update := events.get(key):
+                    previous = self._feedback.get(key)
+                    if previous is not None and update.order < previous.order:
+                        continue
+                    observed = self._with_feedback(device, update)
+                    if observed is not device:
+                        self._feedback[key] = update
+                        self.feedback_observed_at = monotonic()
+                        if observed != device:
+                            snapshot["devices"][index] = observed
+                            changed = True
+        if changed:
+            # async_set_updated_data would postpone the next full status poll.
+            self.async_update_listeners()
+
+    def _reconcile_feedback(self, data: VeluxSnapshot) -> None:
+        """An older REST response must not roll back device data received over the socket."""
+        retained = {}
+        for home, snapshot in data.items():
+            for index, device in enumerate(snapshot["devices"]):
+                key = (home.id, device.id)
+                event = self._feedback.get(key)
+                if event is None or device.last_seen is None:
+                    continue
+                if isinstance(device, VeluxGatewayData) and device.is_raining is None:
+                    continue
+                if isinstance(device, (VeluxWindowData, VeluxShutterData)) and (
+                    device.current_position is None or device.target_position is None
+                ):
+                    continue
+                observed = self._with_feedback(device, event)
+                if observed is not device:
+                    snapshot["devices"][index] = observed
+                    # Once the REST snapshot catches up, later polls own this timestamp.
+                    if device.last_seen < event.last_seen:
+                        retained[key] = event
+        self._feedback = retained
 
     @callback
     def async_register_devices(self) -> None:
@@ -187,6 +293,7 @@ class VeluxCoordinator(DataUpdateCoordinator[VeluxSnapshot]):
                         if (device := device_from_module(module)) is not None
                     ]
                 }
+            self._reconcile_feedback(data)
             self._log_device_transitions(data)
             self.status_observed_at = monotonic()
             return data

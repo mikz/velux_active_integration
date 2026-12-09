@@ -40,6 +40,8 @@ async def async_get_config_entry_diagnostics(
     result.update(
         {
             "status_success": coordinator.last_update_success,
+            "feedback_connected": coordinator.api.feedback_connected,
+            "feedback_age_seconds": observation_age(coordinator.feedback_observed_at),
             "topology_initialized": coordinator.topology_observed_at is not None,
             "topology_failed": coordinator.topology_failed,
             "refresh_in_progress": coordinator.refreshing,
