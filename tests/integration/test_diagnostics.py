@@ -38,6 +38,8 @@ async def test_diagnostics_allowlist_omits_provider_credentials_names_and_errors
         "loaded",
         "schema_version",
         "status_success",
+        "feedback_connected",
+        "feedback_age_seconds",
         "topology_initialized",
         "topology_failed",
         "refresh_in_progress",

@@ -55,7 +55,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: VeluxActiveConfigEntry) 
     coordinator.async_register_devices()
     entry.async_on_unload(coordinator.async_add_listener(coordinator.async_register_devices))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
+    coordinator.async_start_feedback()
     return True
 
 

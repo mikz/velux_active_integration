@@ -50,6 +50,14 @@ To install manually, extract `velux_active.zip` into
 
 ## Rain data and refresh
 
+VELUX gateway rain changes and window position feedback arrive through the account's
+WebSocket event stream. A window update publishes its reported current position,
+target position, and device timestamp together. Home Assistant can use these updates
+immediately, including when a window returns to its previous target during rain.
+The stream only reports observations. Existing HomeKit and automation commands keep
+their configured order. If the connection drops, it reconnects with backoff while
+the normal status poll continues.
+
 The integration polls status every 60 seconds and attempts account topology at
 setup and every 300 seconds. Added devices appear without a reload, including
 when the account previously had no devices or all existing entities were disabled. The `velux_active.refresh`
@@ -75,7 +83,8 @@ that a window is safe to open. Native VELUX rain protection remains on the devic
 
 Before installation, set up a VELUX ACTIVE gateway and account in the VELUX ACTIVE
 app. Home Assistant needs outbound HTTPS access to `app.velux-active.com`.
-Status monitoring needs no local gateway address, callback URL, or OAuth registration.
+The event stream uses outbound WSS on the same host and port. Status monitoring
+needs no local gateway address, callback URL, or OAuth registration.
 Optional window control requires local gateway pairing as described below.
 
 | Parameter | Meaning |
@@ -84,7 +93,8 @@ Optional window control requires local gateway pairing as described below.
 | Password | Required account password, masked in the form. Home Assistant stores it in the config entry; protect your configuration and backups. |
 
 Status polling is fixed at 60 seconds and topology attempts at 300 seconds. Polling intervals are not configurable. Gateway pairing is optional. Gateway, window, shutter, and switch data come from
-cloud snapshots. A connectivity sensor remains available with state `off` when
+cloud snapshots, supplemented by push updates for rain and positions. A
+connectivity sensor remains available with state `off` when
 the cloud successfully reports its device as unreachable. Other measurements
 become unavailable for unreachable or absent devices or failed polls. Missing
 measurements are unknown; numeric zero and boolean false remain valid values.

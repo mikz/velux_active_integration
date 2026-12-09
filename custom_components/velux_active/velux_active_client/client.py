@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -11,9 +11,10 @@ from math import ceil, inf, isfinite, nextafter
 from time import monotonic
 from typing import NoReturn, cast
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError
 
 from .const import API_URL, APP_TYPE, APP_VERSION, OAUTH2_CLIENT_ID, OAUTH2_CLIENT_SECRET
+from .feedback import Feedback, decode_feedback
 
 type JSON = None | bool | int | float | str | list[JSON] | dict[str, JSON]
 
@@ -201,6 +202,7 @@ class VeluxActiveAPI:
         self._websession = websession
         self._base_url = base_url.rstrip("/")
         self.auth_token: AuthToken | None = None
+        self.feedback_connected = False
         self._credentials: tuple[str, str] | None = None
         self._token_lock = asyncio.Lock()
         self._rate_limit = rate_limit_state if rate_limit_state is not None else RateLimitState()
@@ -348,6 +350,39 @@ class VeluxActiveAPI:
             if self.auth_token is not None and self.auth_token.access_token == token:
                 self.auth_token.expires_at = datetime.min
         return await self._request(path, data=data, token=await self.access_token)
+
+    async def feedback_stream(self) -> AsyncIterator[list[Feedback]]:
+        """Subscribe once using the same account and session as the fallback poll."""
+        if monotonic() < self._retry_at:
+            raise RateLimitError(max(1, ceil(self._retry_at - monotonic())))
+        token = await self.access_token
+        try:
+            async with self._websession.ws_connect(self._base_url + "/ws/", heartbeat=30) as ws:
+                await ws.send_json(
+                    {
+                        "action": "Subscribe",
+                        "filter": "silent",
+                        "access_token": token,
+                        "app_type": APP_TYPE,
+                        "platform": "Android",
+                        "version": APP_VERSION,
+                    }
+                )
+                self.feedback_connected = True
+                async for message in ws:
+                    if message.type is WSMsgType.TEXT:
+                        if updates := decode_feedback(message.data):
+                            yield updates
+        except WSServerHandshakeError as err:
+            if err.status == 429:
+                self._raise_rate_limit(
+                    err.headers.get("Retry-After", "60") if err.headers else "60"
+                )
+            raise APIConnectionError("VELUX event subscription was unavailable") from err
+        except (ClientError, TimeoutError) as err:
+            raise APIConnectionError("VELUX event connection was interrupted") from err
+        finally:
+            self.feedback_connected = False
 
     async def set_state(self, home: dict[str, JSON]) -> None:
         """Send a command once; ambiguous transport failures must not renew an override."""
